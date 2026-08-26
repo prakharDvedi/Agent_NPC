@@ -8,7 +8,21 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { NPC_NAME, ACTIONS, setNpcName, buildSystemPrompt } from './persona.js';
+import {
+  CHOPPER_ACTIONS, CHOPPER_NAME, buildChopperSystemPrompt,
+  chopperFallbackReply, isSupportedChopperAction,
+} from './chopper-persona.mjs';
 import { pickPreferredVoice } from './voice-utils.js';
+import {
+  normalizeMemory, normalizeSettings, sanitizeStoredName, storageGet, storageJson, storageSet,
+} from './storage-utils.mjs';
+import { coalesceOverflow, enqueueBounded, isSupportedAction, restoreHistory } from './brain-utils.mjs';
+import { escapeHtml, renderLongReply } from './text-render.mjs';
+import { modalShortcut } from './ui-guards.mjs';
+import {
+  isSupportedPetCommand, normalizePetState, petAssetFallback, petReaction,
+  petRecovery, serializePetState, setPetMood, setPetRuntimeState, transitionPet,
+} from './pet-controller.mjs';
 
 // ---------------------------------------------------------------- config ---
 const CFG = {
@@ -22,6 +36,10 @@ const CFG = {
   npcRadius: 0.35,
   talkRange: 3.4,
   punchRange: 1.9,
+  petWalk: 2.8,
+  petRun: 4.8,
+  petRadius: 0.3,
+  petHeight: 1.35,
   gravity: -14,
   // If a character walks backwards, flip its offset by Math.PI.
   modelYaw: { player: 0, npc: Math.PI }, // player=Xbot(+Z), npc=Soldier(-Z)
@@ -67,6 +85,7 @@ bubbleEl.querySelector('.who').textContent = NPC_NAME.toUpperCase();
 const chatEl = $('chat'), logEl = $('log'), chatForm = $('chatform'),
       chatInput = $('chatinput'), chatSend = $('chatsend');
 const chargeEl = $('charge'), chargeFillEl = $('chargefill'), thinkBubbleEl = $('think');
+const petBarEl = $('petbar');
 
 // ------------------------------------------------------------- renderer ---
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -1202,13 +1221,63 @@ function capsuleFallback(color, yawOffset) {
   return { group, inner: model, yawOffset, anim: new CharacterAnim(model, []) };
 }
 
+function inspectPetAsset(gltf) {
+  const result = {
+    available: true, fallback: false, embeddedTextures: false, textures: 0,
+    skeleton: false, bones: 0, animations: [], triangles: 0, dimensions: [0, 0, 0],
+    orientation: 'unknown',
+  };
+  const box = new THREE.Box3().setFromObject(gltf.scene);
+  const size = box.getSize(new THREE.Vector3());
+  result.dimensions = [size.x, size.y, size.z].map((n) => Number(n.toFixed(3)));
+  const imageDefs = gltf.parser?.json?.images || [];
+  result.embeddedTextures = imageDefs.length > 0 && imageDefs.every((image) => image.bufferView !== undefined || String(image.uri || '').startsWith('data:'));
+  gltf.scene.traverse((obj) => {
+    if (obj.isBone) { result.skeleton = true; result.bones++; }
+    if (obj.isMesh || obj.isSkinnedMesh) {
+      const geometry = obj.geometry;
+      const indexCount = geometry?.index?.count || geometry?.attributes?.position?.count || 0;
+      result.triangles += Math.floor(indexCount / 3);
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      mats.forEach((mat) => { if (mat?.map) result.textures++; });
+    }
+  });
+  result.animations = (gltf.animations || []).map((clip) => String(clip.name || 'unnamed').slice(0, 64));
+  // A near-square footprint is common for a stylized pet. Keep the value as a
+  // diagnostic; the configurable yaw remains the safe runtime choice.
+  result.orientation = `calibrated local -Z → game +Z (yaw ${PET_ASSET_CONFIG.modelYaw.toFixed(2)})`;
+  result.calibratedYaw = PET_ASSET_CONFIG.modelYaw;
+  return result;
+}
+
+function petAssetLog() {
+  if (petAssetDiagnostics.fallback) {
+    logLine('sys', `(pet asset fallback: ${petAssetDiagnostics.reason}; place the downloaded GLB at web/assets/chopper.glb)`);
+    return;
+  }
+  const d = petAssetDiagnostics;
+  logLine('sys', `(pet asset loaded: ${d.triangles.toLocaleString()} triangles; ${d.embeddedTextures ? 'embedded' : 'external'} textures; ${d.skeleton ? `${d.bones} bones` : 'no skeleton'}; animations: ${d.animations.length ? d.animations.join(', ') : 'none'}; orientation ${d.orientation})`);
+}
+
 // ------------------------------------------------------------- entities ---
-let player, npc;
+let player, npc, pet;
+let petAssetDiagnostics = { available: false, fallback: true, reason: 'not loaded' };
 
 const keys = {};
 let camYaw = Math.PI, camPitch = 0.28;
 let pointerLocked = false;
 let chatOpen = false;
+const MODAL_OVERLAY_IDS = ['stats', 'board', 'challenges', 'settings'];
+
+function activeModalId() {
+  return MODAL_OVERLAY_IDS.find((id) => document.getElementById(id)?.style.display === 'block') || null;
+}
+
+function clearGameplayInput() {
+  for (const code of Object.keys(keys)) keys[code] = false;
+  chargeStart = 0;
+  chargeEl.style.display = 'none';
+}
 
 const playerState = { vy: 0, grounded: true, lastPunch: 0, stepAcc: 0 };
 const npcState = {
@@ -1251,24 +1320,37 @@ const mood = { happiness: 7, fedTokens: 0, lastFeed: 0 };
 // -------------------------------------- persistent memory across sessions (M2) ---
 // Nothing you do to him is ever forgotten. Lifetime counters + a diary feed
 // the system prompt, drive the boot greeting, and derive a relationship stage.
+const browserStorage = (() => {
+  try { return globalThis.localStorage; } catch { return null; }
+})();
 const MEM_KEY = 'tiny-gta-memory';
 const memory = (() => {
-  try {
-    const m = JSON.parse(localStorage.getItem(MEM_KEY));
-    if (m && typeof m === 'object' && Array.isArray(m.diary)) return m;
-  } catch { /* first meeting */ }
-  return {
-    sessions: 0, punches: 0, heavyPunches: 0, tomatoHits: 0, runOvers: 0,
-    kos: 0, tokens: 0, obeyed: 0, insults: 0, flowers: 0,
-    playerName: '', firstSeen: new Date().toISOString().slice(0, 10), diary: [],
-  };
+  const m = storageJson(browserStorage, MEM_KEY, null);
+  return normalizeMemory(m);
 })();
 memory.sessions++;
 memory.lastSeen = new Date().toISOString().slice(0, 10);
 function saveMemory() {
-  try { localStorage.setItem(MEM_KEY, JSON.stringify(memory)); } catch { /* full */ }
+  storageSet(browserStorage, MEM_KEY, JSON.stringify(memory));
 }
 saveMemory();
+
+// ----------------------------------------------------------- pet state ---
+// Only this minimal shape is persisted. Position, route, animation, and car
+// occupancy are runtime state and are intentionally rebuilt on every load.
+const PET_KEY = 'tiny-gta-pet';
+let petControllerState = normalizePetState(storageJson(browserStorage, PET_KEY, null));
+function savePetState() {
+  storageSet(browserStorage, PET_KEY, JSON.stringify(serializePetState(petControllerState)));
+}
+savePetState();
+
+function updatePetBar() {
+  if (!petBarEl || !petControllerState) return;
+  const state = petControllerState.inCar ? 'car' : petControllerState.state;
+  const hint = petControllerState.visible ? 'B dismiss · chat “Chopper, ...”' : 'B summon';
+  petBarEl.textContent = `🐾 ${petControllerState.name} · ${state} · ${petControllerState.mood} · ${hint}`;
+}
 
 // Wipe everything he remembers about you — memory, diary, achievements, chat
 // history, chore board, unlocked achievements. Keeps your prefs (volume etc.).
@@ -1276,9 +1358,9 @@ saveMemory();
 function resetMemory() {
   if (!confirm('Wipe his memory of you? Sessions, grudges, diary, achievements, chat history — all gone. He meets you as a stranger. (Your settings stay.)')) return;
   try {
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('tiny-gta-') && k !== 'tiny-gta-settings') localStorage.removeItem(k);
+    for (let i = browserStorage.length - 1; i >= 0; i--) {
+      const k = browserStorage.key(i);
+      if (k && k.startsWith('tiny-gta-') && k !== 'tiny-gta-settings') browserStorage.removeItem(k);
     }
   } catch { /* noop */ }
   location.reload();
@@ -1396,7 +1478,8 @@ const stats = {
   obeyed: 0, insults: 0, kos: 0, carHits: 0, nearMisses: 0, messages: 0,
 };
 const INSULT_RE = /stupid|idiot|useless|dumb|trash|garbage|hate you|shut up|pathetic|loser|worthless|bakwas|nikamma/i;
-const unlockedAch = new Set(JSON.parse(localStorage.getItem('tiny-gta-ach') || '[]'));
+const savedAchievements = storageJson(browserStorage, 'tiny-gta-ach', []);
+const unlockedAch = new Set(Array.isArray(savedAchievements) ? savedAchievements : []);
 let toastTimer = 0;
 function toast(text) {
   const el = document.getElementById('toast');
@@ -1408,7 +1491,7 @@ function toast(text) {
 function ach(id, label) {
   if (unlockedAch.has(id)) return;
   unlockedAch.add(id);
-  localStorage.setItem('tiny-gta-ach', JSON.stringify([...unlockedAch]));
+  storageSet(browserStorage, 'tiny-gta-ach', JSON.stringify([...unlockedAch]));
   toast(`🏆 ${label}`);
   achSound();
 }
@@ -1420,6 +1503,8 @@ function frustrationScore() {
 function toggleStats() {
   const el = document.getElementById('stats');
   if (el.style.display === 'block') { el.style.display = 'none'; return; }
+  document.exitPointerLock?.();
+  clearGameplayInput();
   const rows = [
     ['Punches landed', stats.punches],
     ['Fully-charged haymakers', stats.heavyPunches],
@@ -1445,34 +1530,35 @@ function toggleStats() {
 function reportCardExtras() {
   const quote = sessionQuotes.length ? sessionQuotes[(Math.random() * sessionQuotes.length) | 0] : null;
   const bests = Object.entries(CHALLENGES)
-    .map(([id, c]) => { const b = localStorage.getItem(bestKey(id)); return b ? `${c.name} ${b}s` : null; })
+    .map(([id, c]) => { const b = storageGet(browserStorage, bestKey(id), ''); return b ? `${c.name} ${b}s` : null; })
     .filter(Boolean).join(' · ');
-  return `<div class="row"><span>Session</span><b>#${memory.sessions} · ${lastStage}</b></div>` +
+  return `<div class="row"><span>Session</span><b>#${escapeHtml(memory.sessions)} · ${escapeHtml(lastStage)}</b></div>` +
     `<div class="row"><span>Chores done today</span><b>${chores.filter((c) => c.done).length}/${chores.length}</b></div>` +
-    (quote ? `<div class="hint">his line of the day: “${quote}”</div>` : '') +
-    (bests ? `<div class="hint">🎯 bests: ${bests}</div>` : '');
+    (quote ? `<div class="hint">his line of the day: “${escapeHtml(quote)}”</div>` : '') +
+    (bests ? `<div class="hint">🎯 bests: ${escapeHtml(bests)}</div>` : '');
 }
 // M5: settings panel (O) — releases the pointer so the sliders are usable
 function toggleSettings() {
   const el = document.getElementById('settings');
   if (el.style.display === 'block') { el.style.display = 'none'; return; }
   document.exitPointerLock?.();
+  clearGameplayInput();
   const relRow = `${lastStage} · session #${memory.sessions}` +
     (memory.playerName ? ` · knows you as "${memory.playerName}"` : '');
   el.innerHTML = '<h3>⚙️ SETTINGS &amp; STATUS</h3>' +
     '<div class="sect">Audio &amp; controls</div>' +
-    `<div class="row"><span>Master volume</span><input id="set-vol" type="range" min="0" max="1" step="0.05" value="${settings.volume}"></div>` +
-    `<div class="row"><span>Mouse speed</span><input id="set-sens" type="range" min="0.4" max="2" step="0.1" value="${settings.sens}"></div>` +
+    `<div class="row"><span>Master volume</span><input id="set-vol" type="range" min="0" max="1" step="0.05" value="${escapeHtml(settings.volume)}"></div>` +
+    `<div class="row"><span>Mouse speed</span><input id="set-sens" type="range" min="0.4" max="2" step="0.1" value="${escapeHtml(settings.sens)}"></div>` +
     `<div class="row"><span>His voice on</span><input id="set-voice" type="checkbox" ${voiceOn ? 'checked' : ''}></div>` +
     `<div class="row"><span>Hear his voice</span><button id="set-testvoice" class="dangerbtn" style="background:#3a6">TEST 🔊</button></div>` +
     `<div class="row"><span>Post-FX (bloom)${composer ? '' : ' <i style="color:#8b93a8">(n/a)</i>'}</span><input id="set-fancy" type="checkbox" ${settings.fancy && composer ? 'checked' : ''} ${composer ? '' : 'disabled'}></div>` +
     '<div class="sect">His memory of you</div>' +
-    `<div class="row"><span>Relationship</span><b style="font-size:11px">${relRow}</b></div>` +
-    `<div class="row"><span>Punches / tokens</span><b style="font-size:11px">${memory.punches} / ${memory.tokens}</b></div>` +
+    `<div class="row"><span>Relationship</span><b style="font-size:11px">${escapeHtml(relRow)}</b></div>` +
+    `<div class="row"><span>Punches / tokens</span><b style="font-size:11px">${escapeHtml(memory.punches)} / ${escapeHtml(memory.tokens)}</b></div>` +
     `<div class="row"><span>Achievements</span><b style="font-size:11px">${unlockedAch.size} unlocked</b></div>` +
     `<div class="row"><span>Wipe his memory</span><button id="set-reset" class="dangerbtn">RESET</button></div>` +
     '<div class="sect">Under the hood</div>' +
-    `<div class="row"><span>Brain</span><b style="font-size:11px">${modelLabel}</b></div>` +
+    `<div class="row"><span>Brain</span><b style="font-size:11px">${escapeHtml(modelLabel)}</b></div>` +
     '<div class="keys">🎮 <b>WASD</b> move · <b>Shift</b> run · <b>Space</b> jump · <b>hold&nbsp;T</b> talk · ' +
     '<b>E</b> type · hold <b>click</b> punch · <b>Q</b> tomato · <b>G</b> feed · <b>P</b> pluck · ' +
     '<b>F</b> car · <b>R</b> repair · <b>V</b> voice · <b>J</b> chores · <b>C</b> challenges · <b>Tab</b> receipt</div>' +
@@ -1489,6 +1575,8 @@ function toggleSettings() {
   });
   document.getElementById('set-voice').addEventListener('change', (e) => {
     voiceOn = e.target.checked;
+    settings.voice = voiceOn;
+    saveSettings();
     if (!voiceOn) stopSpeaking();
   });
   document.getElementById('set-testvoice').addEventListener('click', testVoice);
@@ -1571,10 +1659,14 @@ const CHORE_POOL = [
 ];
 function todayKey() { return new Date().toISOString().slice(0, 10); }
 function loadChores() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(`tiny-gta-chores-${todayKey()}`));
-    if (Array.isArray(saved) && saved.length) return saved;
-  } catch { /* fresh board */ }
+  const saved = storageJson(browserStorage, `tiny-gta-chores-${todayKey()}`, null);
+  if (Array.isArray(saved)) {
+    const normalized = saved.map((item) => {
+      const chore = CHORE_POOL.find((candidate) => candidate.action === item?.action);
+      return chore ? { action: chore.action, label: chore.label, done: item.done === true } : null;
+    }).filter(Boolean);
+    if (normalized.length) return normalized;
+  }
   const day = Math.floor(Date.now() / 86400000); // deterministic daily rotation
   const list = [];
   for (let i = 0; i < 5; i++) {
@@ -1585,7 +1677,7 @@ function loadChores() {
 }
 const chores = loadChores();
 function saveChores() {
-  try { localStorage.setItem(`tiny-gta-chores-${todayKey()}`, JSON.stringify(chores)); } catch { /* full */ }
+  storageSet(browserStorage, `tiny-gta-chores-${todayKey()}`, JSON.stringify(chores));
 }
 saveChores();
 const work = { active: false, nextAt: 0 };
@@ -1625,12 +1717,14 @@ function renderBoard(force) {
   const el = document.getElementById('board');
   if (el.style.display !== 'block' && !force) return;
   el.innerHTML = '<h3>📋 CHORE BOARD</h3>' +
-    chores.map((c) => `<div class="row"><span>${c.done ? '✅' : '⬜'} ${c.label}</span></div>`).join('') +
+    chores.map((c) => `<div class="row"><span>${c.done ? '✅' : '⬜'} ${escapeHtml(c.label)}</span></div>`).join('') +
     '<div class="hint">say “get to work” and he does the lot · J to close</div>';
 }
 function toggleBoard() {
   const el = document.getElementById('board');
   if (el.style.display === 'block') { el.style.display = 'none'; return; }
+  document.exitPointerLock?.();
+  clearGameplayInput();
   renderBoard(true);
   el.style.display = 'block';
 }
@@ -1653,9 +1747,10 @@ function startChallenge(id) {
 function challengeWin() {
   if (!challenge.id) return;
   const secs = (performance.now() - challenge.start) / 1000;
-  const prev = parseFloat(localStorage.getItem(bestKey(challenge.id)) || 'Infinity');
+  const saved = Number.parseFloat(storageGet(browserStorage, bestKey(challenge.id), ''));
+  const prev = Number.isFinite(saved) ? saved : Infinity;
   const isBest = secs < prev;
-  if (isBest) { try { localStorage.setItem(bestKey(challenge.id), secs.toFixed(1)); } catch { /* full */ } }
+  if (isBest) storageSet(browserStorage, bestKey(challenge.id), secs.toFixed(1));
   toast(`🏆 ${CHALLENGES[challenge.id].name} — ${secs.toFixed(1)}s${isBest ? ' · NEW BEST' : ` (best ${prev.toFixed(1)}s)`}`);
   achSound();
   challenge.id = null;
@@ -1668,10 +1763,12 @@ function challengeFail(reason) {
 function toggleChallenges() {
   const el = document.getElementById('challenges');
   if (el.style.display === 'block') { el.style.display = 'none'; return; }
+  document.exitPointerLock?.();
+  clearGameplayInput();
   el.innerHTML = '<h3>🎯 CHALLENGES</h3>' +
     Object.entries(CHALLENGES).map(([id, c], i) => {
-      const best = localStorage.getItem(bestKey(id));
-      return `<div class="row"><span><b>${i + 1}</b> · ${c.name}</span><b>${best ? `${best}s` : '—'}</b></div>` +
+      const best = storageGet(browserStorage, bestKey(id), '');
+      return `<div class="row"><span><b>${i + 1}</b> · ${c.name}</span><b>${best ? `${escapeHtml(best)}s` : '—'}</b></div>` +
         `<div class="hint">${c.desc}</div>`;
     }).join('') +
     '<div class="hint" style="margin-top:8px">press 1 / 2 / 3 to start · C to close</div>';
@@ -2058,6 +2155,7 @@ function toggleCar() {
       dropPassenger();
       sendEvent('[event] The ride is over — you both hopped out of the Falcon. Say something about the trip you just had together.');
     }
+    if (petControllerState.inCar) petExitCar();
     return;
   }
   if (chatOpen) return;
@@ -2082,6 +2180,11 @@ function toggleCar() {
     logLine('sys', `You got in the Falcon with ${npcDisplayName} riding shotgun.`);
   } else {
     logLine('sys', 'You took the Falcon out for a spin.');
+  }
+  if (petControllerState.visible && !petControllerState.inCar &&
+      pet.group.position.distanceTo(falconGroup.position) < 4.8 &&
+      petControllerState.state !== 'idle') {
+    petEnterCar();
   }
 }
 function carSound(on) {
@@ -2115,6 +2218,7 @@ function hornSound() {
 }
 function updateCar(dt) {
   if (!car.inCar) return;
+  if (chatOpen || activeModalId()) { car.speed = 0; return; }
   const accel = (keys.KeyW ? 9 : 0) - (keys.KeyS ? 8 : 0);
   car.speed += accel * dt;
   car.speed -= car.speed * 1.6 * dt;
@@ -2278,6 +2382,7 @@ function throwTomato() {
   tomatoes.push({ mesh, vel: look.multiplyScalar(14).add(new THREE.Vector3(0, 1.2, 0)) });
   whooshSound();
   stats.tomatoes++;
+  petReact('tomato');
 }
 function splatSound() {
   if (!audioCtx || !stepBuf) return;
@@ -2366,11 +2471,32 @@ function triggerKO() {
   }, 12100);
 }
 
-// Preserve every player/event message while the local model is busy. The old
-// single slot silently replaced earlier events (or a voice message) under load.
+// Preserve a bounded event backlog while the local model is busy. The old
+// single slot silently replaced earlier events (or a voice message) under load;
+// overflow is now explicitly coalesced and surfaced to the model/player.
 const pendingMessages = [];
+const MAX_PENDING_MESSAGES = 8;
+let pendingOverflowCount = 0;
 function queueBrainMessage(text) {
-  if (pendingMessages.length < 8) pendingMessages.push(text);
+  if (enqueueBounded(pendingMessages, text, MAX_PENDING_MESSAGES)) return true;
+  // Keep the queue bounded, but make the loss explicit to both the player and
+  // the model. Repeated background events share one stable summary entry while
+  // retaining the latest dropped event for useful context.
+  pendingOverflowCount++;
+  const last = pendingMessages.length - 1;
+  if (last >= 0) coalesceOverflow(pendingMessages, last, pendingOverflowCount, text);
+  if (pendingOverflowCount === 1) {
+    logLine('sys', '(NPC event queue full — additional background events coalesced)');
+  }
+  return false;
+}
+
+function drainPendingMessage() {
+  if (brainBusy || !pendingMessages.length) {
+    if (!pendingMessages.length) pendingOverflowCount = 0;
+    return;
+  }
+  sendToBrain(pendingMessages.shift());
 }
 
 function startProc(type, secs) {
@@ -2381,14 +2507,13 @@ function startProc(type, secs) {
 // ----------------------------------------------------------------- audio ---
 // M5: player settings (O key) — persisted across sessions
 const settings = (() => {
-  const base = { volume: 1, sens: 1, fancy: true };
-  try { return { ...base, ...JSON.parse(localStorage.getItem('tiny-gta-settings') || '{}') }; }
-  catch { return base; }
+  return normalizeSettings(storageJson(browserStorage, 'tiny-gta-settings', {}));
 })();
 function saveSettings() {
-  try { localStorage.setItem('tiny-gta-settings', JSON.stringify(settings)); } catch { /* full */ }
+  storageSet(browserStorage, 'tiny-gta-settings', JSON.stringify(settings));
 }
 let audioCtx = null, stepBuf = null, masterGain = null;
+let chopperIntroAudio = null;
 function initAudio() {
   if (audioCtx) return;
   try {
@@ -2418,6 +2543,31 @@ function initAudio() {
     const sd = stepBuf.getChannelData(0);
     for (let i = 0; i < slen; i++) sd[i] = (Math.random() * 2 - 1) * (1 - i / slen) ** 2;
   } catch { /* no audio, no problem */ }
+}
+function playChopperIntroduction() {
+  try {
+    if (!chopperIntroAudio) {
+      chopperIntroAudio = new Audio('./assets/chopperfinal.mp3');
+      chopperIntroAudio.preload = 'auto';
+      chopperIntroAudio.addEventListener('error', () => {
+        logLine('sys', '(Chopper introduction audio is unavailable; the pet can still play normally.)');
+      }, { once: true });
+    } else {
+      chopperIntroAudio.pause();
+      chopperIntroAudio.currentTime = 0;
+    }
+    chopperIntroAudio.volume = Math.max(0, Math.min(1, Number(settings.volume) || 0.7));
+    const playback = chopperIntroAudio.play();
+    if (playback?.catch) playback.catch(() => {
+      logLine('sys', '(Chopper introduction audio was blocked by the browser; enable sound and summon him again.)');
+    });
+  } catch {
+    logLine('sys', '(Chopper introduction audio could not start; the pet can still play normally.)');
+  }
+}
+function stopChopperIntroduction() {
+  if (!chopperIntroAudio) return;
+  try { chopperIntroAudio.pause(); chopperIntroAudio.currentTime = 0; } catch { /* noop */ }
 }
 function footstep(run) {
   if (!audioCtx || !stepBuf) return;
@@ -2586,7 +2736,7 @@ function playerHurtFlash() {
 }
 
 // ------------------------------------------------------------ NPC voice ---
-let voiceOn = true, chosenVoiceEn = null, chosenVoiceHi = null, indianVoiceFound = false;
+let voiceOn = settings.voice, chosenVoiceEn = null, chosenVoiceHi = null, indianVoiceFound = false;
 const DEVANAGARI_RE = /[ऀ-ॿ]/; // any Hindi character in the reply
 
 function debugVoice(msg) {
@@ -2612,10 +2762,12 @@ function pickVoice() {
 if ('speechSynthesis' in window) {
   setTimeout(() => pickVoice(), 100); // async voice load
   speechSynthesis.addEventListener('voiceschanged', pickVoice);
+  speechSynthesis.addEventListener('voiceschanged', pickChopperVoice);
 }
 
 let sayAvailable = false;  // macOS `say` server voice — set from /health at boot
 let currentAudio = null;   // the <audio> playing a server-synthesized line
+let chopperVoice = null;
 function stopSpeaking() {
   speechSynthesis?.cancel?.();
   if (currentAudio) { try { currentAudio.pause(); } catch { /* noop */ } currentAudio = null; }
@@ -2801,16 +2953,15 @@ let modelLabel = 'no model';
 let npcDisplayName = 'Agent';
 let bootModelId = '';
 let gameMinutes = 19 * 60 + 40;
+let chopperHistory = [];
+let chopperBrainBusy = false;
 
 // M5 onboarding: he asks your name on first meeting; the next short,
 // non-command reply is taken as the answer (scripted — no LLM round-trip).
 let awaitingName = false;
 function captureName(raw) {
-  const name = raw
-    .replace(/^(i\s*am|i'?m|my\s+name\s+is|it'?s|call\s+me|mera\s+naam)\s+/i, '')
-    .replace(/[^\p{L}\p{M}\s'-]/gu, '')
-    .trim()
-    .slice(0, 24);
+  const name = sanitizeStoredName(raw
+    .replace(/^(i\s*am|i'?m|my\s+name\s+is|it'?s|call\s+me|mera\s+naam)\s+/i, ''));
   awaitingName = false;
   if (!name) return false;
   memory.playerName = name.charAt(0).toUpperCase() + name.slice(1);
@@ -2857,21 +3008,16 @@ function bootGreeting() {
 
 function initHistory(systemPrompt) {
   // Try restoring from localStorage
-  const saved = localStorage.getItem(`tiny-gta-history-${npcDisplayName}`);
-  if (saved) {
-    try {
-      const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 1) {
-        // Replace system prompt with current one (in case it changed)
-        parsed[0] = { role: 'system', content: systemPrompt };
-        // Repair pre-fix sessions where a malformed model reply was stored
-        // verbatim and then taught the model to echo `say` / `action` keys.
-        history = parsed.map((m) => m?.role === 'assistant'
-          ? { ...m, content: JSON.stringify(parseReply(m.content)) }
-          : m);
-        return;
-      }
-    } catch { /* fresh start */ }
+  const parsed = storageJson(browserStorage, `tiny-gta-history-${npcDisplayName}`, null);
+  if (Array.isArray(parsed) && parsed.length > 1) {
+    // Replace system prompt with current one (in case it changed)
+    parsed[0] = { role: 'system', content: systemPrompt };
+    // Repair pre-fix sessions where a malformed model reply was stored
+    // verbatim and then taught the model to echo `say` / `action` keys.
+    history = parsed.map((m) => m?.role === 'assistant'
+      ? { ...m, content: JSON.stringify(parseReply(m.content)) }
+      : m);
+    return;
   }
   history = [{ role: 'system', content: systemPrompt }];
 }
@@ -2881,8 +3027,8 @@ function saveHistory() {
     // Cap at 20 (system + last 19). Fewer messages = smaller prompt = faster
     // replies; long-term continuity lives in the [memory] block, not history.
     if (history.length > 20) history.splice(1, history.length - 20);
-    localStorage.setItem(`tiny-gta-history-${npcDisplayName}`, JSON.stringify(history));
-  } catch { /* storage full — no big deal */ }
+    storageSet(browserStorage, `tiny-gta-history-${npcDisplayName}`, JSON.stringify(history));
+  } catch { /* serialization failure — no big deal */ }
 }
 
 // P0-2: deterministic fallback command mapper (EN + HI + Hinglish).
@@ -2930,6 +3076,58 @@ const COMMAND_MAP = [
   { re: /\bselfie|(take\s+(a\s+)?)?photo\s+(kheecho?|lo)|फोटो|सेल्फी/i, action: 'selfie' },
 ];
 
+// Pet intent is parsed before the NPC command mapper and never enters the
+// model action protocol. The controller is the only authority that executes it.
+const PET_COMMAND_MAP = [
+  { re: /\b(summon|call)\s+(the\s+)?(pet|chopper)\b|chopper\s+aa/i, action: 'summon' },
+  { re: /\b(dismiss|send\s+(the\s+)?(pet|chopper)\s+away)\b/i, action: 'dismiss' },
+  { re: /\b(pet|chopper)\s+(follow|come|stay)\b/i, action: (text) => text.match(/\b(follow|come|stay)\b/i)[1].toLowerCase() },
+  { re: /\b(wait|stay)\s+(by|beside|near)\s+(the\s+)?(car|falcon)\b/i, action: 'wait_car' },
+  { re: /\b(pet|chopper)\s+(ride|enter|go)\s+(in\s+)?(the\s+)?(car|falcon)\b|\b(chopper|pet)\s+come\s+along/i, action: 'enter_car' },
+  { re: /\b(pet|chopper)\s+(exit|leave)\s+(the\s+)?(car|falcon)\b/i, action: 'exit_car' },
+];
+
+function petCommandFromText(text) {
+  for (const cmd of PET_COMMAND_MAP) {
+    if (cmd.re.test(text)) return typeof cmd.action === 'function' ? cmd.action(text) : cmd.action;
+  }
+  return null;
+}
+
+function pickChopperVoice() {
+  if (!('speechSynthesis' in window)) return null;
+  const voices = speechSynthesis.getVoices?.() || [];
+  const otherVoices = voices.filter((voice) => voice && voice !== chosenVoiceEn);
+  const english = otherVoices.filter((voice) => /^en(?:[-_]|$)/i.test(String(voice.lang || '')));
+  chopperVoice = english.find((voice) => /samantha|karen|moira|tessa|junior|child|cute/i.test(voice.name))
+    || english[0] || otherVoices[0] || chosenVoiceEn || voices[0] || null;
+  return chopperVoice;
+}
+
+function speakChopperBrowser(toSpeak) {
+  if (!('speechSynthesis' in window)) {
+    logLine('sys', '(this browser has no speech synthesis — Chopper remains text-only)');
+    return;
+  }
+  if (!chopperVoice) pickChopperVoice();
+  const utterance = new SpeechSynthesisUtterance(toSpeak);
+  utterance.voice = chopperVoice;
+  utterance.lang = 'en-IN';
+  utterance.rate = 1.02;
+  utterance.pitch = 1.34;
+  utterance.volume = settings.volume ?? 1;
+  try { speechSynthesis.speak(utterance); } catch { logLine('sys', '(Chopper voice could not start)'); }
+}
+
+function speakChopper(text) {
+  if (!voiceOn) return;
+  const clean = String(text || '').replace(/\*[^*]*\*/g, '').trim().slice(0, 600);
+  if (!clean) return;
+  stopChopperIntroduction();
+  stopSpeaking();
+  speakChopperBrowser(clean);
+}
+
 // "jump 4 times" / "jump twice" / "chaar baar kood" → jump:<n>
 const NUM_WORDS = { two: 2, twice: 2, three: 3, thrice: 3, four: 4, five: 5, do: 2, teen: 3, chaar: 4, char: 4, paanch: 5, 'दो': 2, 'तीन': 3, 'चार': 4, 'पांच': 5, 'पाँच': 5 };
 function commandFromText(text) {
@@ -2941,7 +3139,7 @@ function commandFromText(text) {
     if (n >= 2) return `jump:${Math.min(n, 8)}`;
   }
   for (const cmd of COMMAND_MAP) {
-    if (cmd.re.test(text)) return cmd.action;
+    if (cmd.re.test(text)) return typeof cmd.action === 'function' ? cmd.action(text) : cmd.action;
   }
   return null;
 }
@@ -3038,7 +3236,126 @@ function scrubSceneLeak(text) {
   return kept || text;
 }
 
+function isChopperAddressed(text) {
+  const input = String(text || '').trim();
+  const directAddress = /\bchopper\b/i.test(input) || /^(?:the\s+)?pet\b/i.test(input);
+  return directAddress || Boolean(petCommandFromText(input));
+}
+
+function chopperObservation() {
+  const state = petControllerState.inCar ? 'car' : petControllerState.state;
+  const distance = pet?.group && player?.group
+    ? pet.group.position.distanceTo(player.group.position).toFixed(1)
+    : 'unknown';
+  return [
+    `Chopper state: ${state}; visible: ${petControllerState.visible}; mood: ${petControllerState.mood}.`,
+    `Distance from player: ${distance}m; Falcon occupied: ${car.inCar}.`,
+    `Agent mood: ${Math.round(mood.happiness)}/10; player is ${seen.activity}.`,
+  ].join('\n');
+}
+
+function resetChopperHistory() {
+  chopperHistory = [{
+    role: 'system',
+    content: buildChopperSystemPrompt(bootModelId || modelLabel, chopperObservation()),
+  }];
+}
+
+function showChopperDialogue(say, secs = 5) {
+  const safe = String(say || '').slice(0, 1200);
+  logLine('n', `${CHOPPER_NAME}: ${safe}`);
+  if (petControllerState.visible) showPetBubble(safe, secs);
+}
+
+function applyChopperAction(action) {
+  const normalized = String(action || 'none').toLowerCase().trim();
+  if (!isSupportedChopperAction(normalized)) {
+    logLine('sys', `(ignored unsupported Chopper action: ${normalized || 'empty'})`);
+    return false;
+  }
+  if (isSupportedPetCommand(normalized)) return applyPetCommand(normalized);
+  if (!pet?.group || !petControllerState.visible) return normalized === 'none';
+  const now = performance.now();
+  if (normalized === 'sleep') {
+    petRuntime.route = [];
+    petRuntime.after = null;
+    petRuntime.sleepyAcc = 12;
+    petControllerState = setPetRuntimeState(petControllerState, 'sleepy');
+  } else if (normalized === 'bounce') {
+    petRuntime.gesture = 'bounce';
+    petRuntime.gestureUntil = now + 1100;
+    petRuntime.vy = Math.max(petRuntime.vy, 3.8);
+  } else if (normalized === 'wave') {
+    petRuntime.gesture = 'wave';
+    petRuntime.gestureUntil = now + 1800;
+  } else if (normalized === 'react') {
+    petRuntime.gesture = 'react';
+    petRuntime.gestureUntil = now + 1200;
+  }
+  persistPetControllerState();
+  return true;
+}
+
+async function sendToChopper(text) {
+  if (chopperBrainBusy) {
+    logLine('sys', '(Chopper is still talking — try again in a moment)');
+    return;
+  }
+  const userText = String(text || '').trim();
+  if (!userText) return;
+  chopperBrainBusy = true;
+  const command = petCommandFromText(userText);
+  if (command) applyPetCommand(command);
+  if (petControllerState.visible) petReact('chat');
+  if (command === 'summon') {
+    // Summoning has one consistent introduction: the bundled voice clip and
+    // the fixed bubble. Do not add a second model-generated greeting on top.
+    statusEl.textContent = modelLabel;
+    chopperBrainBusy = false;
+    return;
+  }
+  statusEl.textContent = `${CHOPPER_NAME} is thinking…`;
+  if (!chopperHistory.length) resetChopperHistory();
+  const historyBeforeTurn = chopperHistory.slice();
+  chopperHistory.push({ role: 'user', content: `${chopperObservation()}\n${userText}` });
+  if (chopperHistory.length > 12) chopperHistory.splice(1, chopperHistory.length - 12);
+  try {
+    const res = await fetch('/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entity: 'chopper', messages: chopperHistory }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    let { say, action, mood: replyMood } = parseReply(data.reply);
+    if (!isSupportedChopperAction(action)) {
+      logLine('sys', `(ignored unsupported Chopper action: ${action || 'empty'})`);
+      action = 'none';
+    }
+    chopperHistory.push({ role: 'assistant', content: JSON.stringify({ say, action, mood: replyMood }) });
+    showChopperDialogue(say, Math.max(4, say.length * 0.07));
+    speakChopper(say);
+    if (action !== command) applyChopperAction(action);
+    statusEl.textContent = replyMood ? `${modelLabel} · Chopper feels ${replyMood}` : modelLabel;
+  } catch (error) {
+    chopperHistory = historyBeforeTurn;
+    const fallback = chopperFallbackReply(userText, { command });
+    showChopperDialogue(fallback.say, 4);
+    speakChopper(fallback.say);
+    if (fallback.action !== command) applyChopperAction(fallback.action);
+    logLine('sys', `(Chopper brain fallback: ${String(error.message || error).slice(0, 160)})`);
+    statusEl.textContent = modelLabel;
+  } finally {
+    chopperBrainBusy = false;
+    if (chatOpen) chatInput.focus();
+  }
+}
+
 async function sendToBrain(text, _lastUserText) {
+  const routedUserText = _lastUserText || text;
+  if (!text.startsWith('[') && isChopperAddressed(routedUserText)) {
+    return sendToChopper(routedUserText);
+  }
   if (brainBusy) return;
   if (performance.now() < npcState.koUntil) {
     logLine('sys', "(he's rebooting — nobody's home right now)");
@@ -3061,7 +3378,12 @@ async function sendToBrain(text, _lastUserText) {
   const displayName = npcDisplayName || NPC_NAME;
   statusEl.textContent = `${displayName} is thinking…`;
   chatSend.disabled = true;
-  const userText = _lastUserText || text;
+  const userText = routedUserText;
+  const petCommand = text.startsWith('[') ? null : petCommandFromText(userText);
+  if (petCommand) applyPetCommand(petCommand);
+  if (!text.startsWith('[')) petReact('chat');
+  const historyBeforeTurn = history.slice();
+  let turnSucceeded = false;
   history.push({ role: 'user', content: `${observation()}\n${text}` });
   if (history.length > 20) history.splice(1, history.length - 20);
   try {
@@ -3073,6 +3395,10 @@ async function sendToBrain(text, _lastUserText) {
     const data = await res.json();
     if (data.error) throw new Error(data.error);
     let { say, action, mood: replyMood } = parseReply(data.reply);
+    if (!isSupportedAction(action, ACTIONS)) {
+      logLine('sys', `(ignored unsupported NPC action: ${action || 'empty'})`);
+      action = 'none';
+    }
     // Never feed a malformed raw reply back to the model; one broken turn used
     // to teach the next turn to print its JSON keys in the visible dialogue.
     history.push({ role: 'assistant', content: JSON.stringify({ say, action, mood: replyMood }) });
@@ -3081,7 +3407,7 @@ async function sendToBrain(text, _lastUserText) {
     // user clearly commanded an action, force it… unless he's genuinely
     // miserable (happiness < 2), in which case the refusal STANDS and the
     // player must bribe (G) or slap (click) to get compliance. That's the game.
-    let commanded = commandFromText(userText);
+    let commanded = petCommand ? null : commandFromText(userText);
     // psycho mode: nothing gets through — he doesn't do tricks anymore
     if (commanded && performance.now() < psycho.until) {
       commanded = null;
@@ -3117,13 +3443,7 @@ async function sendToBrain(text, _lastUserText) {
 
     // P1-7: long-answer UX — code/long replies go fully into log, bubble skipped
     if (say.length > 250) {
-      const div = document.createElement('div');
-      div.className = 'n';
-      // Render code blocks with monospace
-      const rendered = say.replace(/```(\w*)\n?([\s\S]*?)```/g, '<pre><code>$2</code></pre>')
-                          .replace(/`([^`]+)`/g, '<code>$1</code>')
-                          .replace(/\n/g, '<br>');
-      div.innerHTML = `<strong>${displayName}:</strong> ${rendered}`;
+      const div = renderLongReply(say, displayName);
       logEl.appendChild(div);
       logEl.scrollTop = logEl.scrollHeight;
     } else {
@@ -3140,17 +3460,22 @@ async function sendToBrain(text, _lastUserText) {
     applyAction(action);
     if (action && action !== 'none' && !text.startsWith('[')) { stats.obeyed++; memAdd('obeyed'); }
     saveHistory();
+    turnSucceeded = true;
     statusEl.textContent = replyMood ? `${modelLabel} · ${displayName} feels ${replyMood}` : modelLabel;
   } catch (e) {
+    if (!turnSucceeded) restoreHistory(history, historyBeforeTurn);
     logLine('sys', `(brain error: ${e.message})`);
     statusEl.textContent = modelLabel;
   } finally {
     brainBusy = false;
     chatSend.disabled = false;
     if (chatOpen) chatInput.focus();
-    // Drain one queued event/message at a time so history stays in order.
+    // Yield between queued events so a direct user chat turn can claim the
+    // next slot instead of waiting behind the whole bounded backlog.
     if (pendingMessages.length) {
-      sendToBrain(pendingMessages.shift());
+      setTimeout(drainPendingMessage, 0);
+    } else {
+      pendingOverflowCount = 0;
     }
   }
 }
@@ -3193,6 +3518,285 @@ function carSpot() {
     falconGroup.position.x - Math.cos(h) * 1.7,
     falconGroup.position.z + Math.sin(h) * 1.7,
   );
+}
+
+const petRuntime = {
+  route: [], finalTarget: null, after: null, stuckAcc: 0, stuckCount: 0,
+  lastPos: new THREE.Vector3(), followAge: 9, nextMoveReaction: 0, sleepyAcc: 0,
+  vy: 0, gesture: '', gestureUntil: 0,
+};
+const petPresentation = { phase: 0 };
+
+// Chopper's imported model was visually calibrated in the game camera: its
+// local forward axis points toward -Z, while the world movement convention is
+// +Z. Keep this transform explicit so movement code never has to guess.
+const PET_ASSET_CONFIG = Object.freeze({ modelYaw: Math.PI, scale: 0.58 });
+
+function persistPetControllerState() {
+  savePetState();
+  updatePetBar();
+  if (globalThis.__petDiagnostics) {
+    globalThis.__petDiagnostics = {
+      ...globalThis.__petDiagnostics,
+      state: serializePetState(petControllerState),
+      runtime: {
+        state: petControllerState.inCar ? 'car' : petControllerState.state,
+        mood: petControllerState.mood,
+        visible: petControllerState.visible,
+        groupYaw: pet?.group?.rotation?.y ?? null,
+        modelYaw: PET_ASSET_CONFIG.modelYaw,
+      },
+    };
+  }
+}
+
+function petSetRoute(targetXZ, after = null, state = 'follow', goal = after || '') {
+  if (!pet?.group) return;
+  const clear = findClearNear(targetXZ[0], targetXZ[1]);
+  petRuntime.route = routeTo(pet.group.position, clear[0], clear[1]);
+  petRuntime.finalTarget = clear;
+  petRuntime.after = after;
+  petControllerState = setPetRuntimeState(petControllerState, state, goal);
+  petRuntime.sleepyAcc = 0;
+  petRuntime.stuckAcc = 0;
+  petRuntime.stuckCount = 0;
+  updatePetBar();
+}
+
+function petMoveToward(target, speed, dt) {
+  const dir = new THREE.Vector3(target.x - pet.group.position.x, 0, target.z - pet.group.position.z);
+  const dist = dir.length();
+  if (dist < 0.05) return 0;
+  dir.normalize();
+  const px = pet.group.position.x, pz = pet.group.position.z;
+  if (pointHits(px + dir.x * 0.45, pz + dir.z * 0.45, CFG.petRadius + 0.03)) {
+    const base = Math.atan2(dir.x, dir.z);
+    for (const off of [0.6, -0.6, 1.1, -1.1, 1.6, -1.6]) {
+      const a = base + off, dx = Math.sin(a), dz = Math.cos(a);
+      if (!pointHits(px + dx * 0.45, pz + dz * 0.45, CFG.petRadius + 0.03)) {
+        dir.set(dx, 0, dz); break;
+      }
+    }
+  }
+  pet.group.position.addScaledVector(dir, Math.min(speed * dt, dist));
+  petFaceToward({ x: pet.group.position.x + dir.x, z: pet.group.position.z + dir.z }, dt);
+  return dist;
+}
+
+function petFaceToward(target, dt = 1 / 60) {
+  if (!pet?.group || !target) return;
+  const dx = target.x - pet.group.position.x;
+  const dz = target.z - pet.group.position.z;
+  if (Math.abs(dx) + Math.abs(dz) < 0.001) return;
+  const want = Math.atan2(dx, dz);
+  let dy = Math.atan2(Math.sin(want - pet.group.rotation.y), Math.cos(want - pet.group.rotation.y));
+  pet.group.rotation.y += dy * Math.min(1, dt * 12);
+}
+
+function petAdvanceRoute(speed, dt) {
+  const wp = petRuntime.route[0];
+  if (!wp) return true;
+  const dist = petMoveToward(wp, speed, dt);
+  if (dist < 0.4) petRuntime.route.shift();
+  return petRuntime.route.length === 0;
+}
+
+function petEnterCar() {
+  if (!pet?.group || !petControllerState.visible || !car.inCar) return false;
+  petControllerState = setPetRuntimeState(petControllerState, 'car');
+  petControllerState.inCar = true;
+  petControllerState.relationship.rides++;
+  petRuntime.route = [];
+  petRuntime.after = null;
+  petRuntime.vy = 0;
+  pet.group.visible = true;
+  pet.anim.gestureUntil = 0;
+  persistPetControllerState();
+  showPetBubble('Chopper hops into the Falcon.', 2.5);
+  return true;
+}
+
+function petExitCar() {
+  if (!petControllerState.inCar || !pet?.group) return;
+  petControllerState = setPetRuntimeState(petControllerState, 'stay');
+  petControllerState.inCar = false;
+  const [x, z] = findClearNear(falconGroup.position.x - 2.5, falconGroup.position.z);
+  pet.group.position.set(x, 0, z);
+  petRuntime.vy = 0;
+  pet.group.visible = true;
+  persistPetControllerState();
+}
+
+function applyPetCommand(command) {
+  if (!isSupportedPetCommand(command)) {
+    logLine('sys', `(ignored unsupported pet command: ${String(command || 'empty').slice(0, 48)})`);
+    return false;
+  }
+  if (!pet?.group) return false;
+  const result = transitionPet(petControllerState, command);
+  if (!result.accepted) {
+    logLine('sys', `(pet command rejected: ${result.reason})`);
+    return false;
+  }
+  petControllerState = result.state;
+  const now = performance.now();
+  switch (command) {
+    case 'summon': {
+      // Put the first summon at camera-right so the companion is visible
+      // immediately instead of spawning directly behind the player model.
+      const side = new THREE.Vector3(Math.cos(camYaw), 0, -Math.sin(camYaw));
+      const [x, z] = findClearNear(player.group.position.x + side.x * 1.35, player.group.position.z + side.z * 1.35);
+      pet.group.position.set(x, 0, z); pet.group.visible = true;
+      petRuntime.vy = 0; petRuntime.gesture = ''; petRuntime.gestureUntil = 0;
+      petFaceToward(player.group.position, 1);
+      petRuntime.route = []; petRuntime.after = null; petRuntime.followAge = 9; petRuntime.sleepyAcc = 0;
+      break;
+    }
+    case 'dismiss':
+      if (petControllerState.inCar) petExitCar();
+      pet.group.visible = false; petRuntime.route = []; petRuntime.after = null;
+      break;
+    case 'follow': petRuntime.route = []; petRuntime.followAge = 9; petRuntime.sleepyAcc = 0; break;
+    case 'stay': petRuntime.route = []; petRuntime.sleepyAcc = 0; break;
+    case 'come': {
+      const dir = new THREE.Vector3().subVectors(pet.group.position, player.group.position).setY(0);
+      if (dir.lengthSq() < 0.2) dir.set(1, 0, 0);
+      dir.normalize();
+      petSetRoute([player.group.position.x + dir.x * 1.25, player.group.position.z + dir.z * 1.25], null, 'follow', 'come');
+      break;
+    }
+    case 'wait_car': petSetRoute(carSpot(), 'wait_car', 'stay', 'wait_car'); break;
+    case 'enter_car':
+      if (car.inCar && pet.group.position.distanceTo(falconGroup.position) < 4.8) petEnterCar();
+      else petSetRoute(carSpot(), 'enter_car', 'stay', 'enter_car');
+      break;
+    case 'exit_car': petExitCar(); break;
+    default: break;
+  }
+  if (command !== 'dismiss') pet.group.visible = petControllerState.visible;
+  persistPetControllerState();
+  if (command === 'summon') {
+    playChopperIntroduction();
+    showPetBubble('Hi i am chopper hi team and and Sushmita', 4);
+  }
+  else if (command === 'dismiss') logLine('sys', '(Chopper trots off for a little break.)');
+  else if (command === 'stay') showPetBubble('Chopper sits and stays.', 2.5);
+  else if (command === 'come') showPetBubble('Chopper comes running.', 2.5);
+  return true;
+}
+
+let petBubbleUntil = 0;
+function showPetBubble(text, secs = 3) {
+  if (!pet?.group || !petControllerState.visible) return;
+  petBubbleUntil = performance.now() + secs * 1000;
+  bubbleUntil = petBubbleUntil;
+  // The shared bubble is textContent-only; no model or persisted string enters HTML.
+  bubbleTxt.textContent = text;
+  bubbleEl.style.display = 'block';
+  bubbleEl.querySelector('.who').textContent = petControllerState.name.toUpperCase();
+}
+
+function petReact(event, detail = '') {
+  const result = petReaction(petControllerState, event, detail);
+  petControllerState = setPetMood(result.state, result.state.mood);
+  if (result.line) showPetBubble(result.line, 2.4);
+  persistPetControllerState();
+}
+
+function updatePetCar() {
+  if (!pet?.group || !petControllerState.inCar) return;
+  const c = Math.cos(car.heading), s = Math.sin(car.heading);
+  pet.group.position.set(
+    falconGroup.position.x + c * 0.34 + s * -0.72,
+    0.42,
+    falconGroup.position.z - s * 0.34 + c * -0.72,
+  );
+  pet.group.rotation.y = car.heading;
+}
+
+function updatePet(dt) {
+  if (!pet?.group || !petControllerState.visible || petControllerState.inCar) return;
+  const now = performance.now();
+  const pPos = player.group.position;
+  petRuntime.vy += CFG.gravity * dt;
+  const nextY = pet.group.position.y + petRuntime.vy * dt;
+  if (nextY <= 0) {
+    if (petRuntime.vy < -4) footstep(false);
+    pet.group.position.y = 0;
+    petRuntime.vy = 0;
+  } else {
+    pet.group.position.y = nextY;
+  }
+  const dToPlayer = pet.group.position.distanceTo(pPos);
+  let moving = false;
+  let speed = CFG.petWalk;
+  if (petControllerState.state === 'follow' && petControllerState.goal !== 'come') {
+    petRuntime.followAge += dt;
+    if (dToPlayer > 2.0) {
+      if (segClear(pet.group.position.x, pet.group.position.z, pPos.x, pPos.z)) petRuntime.route = [];
+      else if (!petRuntime.route.length || petRuntime.followAge > 1.5) {
+        petRuntime.finalTarget = [pPos.x, pPos.z];
+        petRuntime.route = routeTo(pet.group.position, pPos.x, pPos.z); petRuntime.followAge = 0;
+      }
+      speed = dToPlayer > 6 ? CFG.petRun : CFG.petWalk;
+      if (petRuntime.route.length) petAdvanceRoute(speed, dt); else petMoveToward(pPos, speed, dt);
+      moving = true;
+    }
+  } else if (petRuntime.route.length && ['come', 'wait_car', 'enter_car'].includes(petControllerState.goal)) {
+    moving = true;
+    const arrived = petAdvanceRoute(CFG.petRun, dt);
+    if (arrived) {
+      if (petRuntime.after === 'enter_car' && car.inCar && pet.group.position.distanceTo(falconGroup.position) < 4.8) petEnterCar();
+      else if (petRuntime.after === 'enter_car') petControllerState = setPetRuntimeState(petControllerState, 'stay', 'wait_car');
+      petRuntime.after = null;
+      if (petControllerState.goal === 'come') petControllerState = setPetRuntimeState(petControllerState, 'stay');
+      persistPetControllerState();
+    }
+  }
+  if (moving) {
+    petRuntime.stuckAcc += dt;
+    if (petRuntime.stuckAcc >= 0.9) {
+      const moved = pet.group.position.distanceTo(petRuntime.lastPos);
+      const recovery = petRecovery({ distance: dToPlayer, stuckSeconds: moved < 0.16 ? petRuntime.stuckAcc : 0, state: petControllerState.state });
+      if (recovery === 'reroute' && petRuntime.finalTarget) {
+        petRuntime.stuckCount++;
+        if (petRuntime.stuckCount > 2) {
+          petControllerState = setPetRuntimeState(petControllerState, 'stay'); petRuntime.route = [];
+        } else {
+          petRuntime.route = routeTo(pet.group.position, petRuntime.finalTarget[0], petRuntime.finalTarget[1]);
+          petRuntime.followAge = 0;
+        }
+      } else if (recovery === 'come') {
+        petRuntime.route = routeTo(pet.group.position, pPos.x, pPos.z); petRuntime.followAge = 0;
+      }
+      petRuntime.stuckAcc = 0; petRuntime.lastPos.copy(pet.group.position);
+    }
+  } else petRuntime.lastPos.copy(pet.group.position);
+  if (!moving && petControllerState.state === 'stay' && !petControllerState.goal) {
+    petRuntime.sleepyAcc += dt;
+    if (petRuntime.sleepyAcc > 12) petControllerState = setPetRuntimeState(petControllerState, 'sleepy');
+  } else if (moving || petControllerState.state !== 'sleepy') petRuntime.sleepyAcc = 0;
+  resolveCircle(pet.group.position, CFG.petRadius);
+  if (petControllerState.goal === 'wait_car' && pet.group.position.distanceTo(falconGroup.position) < 4.8) {
+    petFaceToward(falconGroup.position, dt);
+  }
+  updatePetPresentation(dt, moving);
+}
+
+function updatePetPresentation(dt, moving) {
+  if (!pet?.inner || !petControllerState.visible) return;
+  petPresentation.phase += dt * (moving ? 8 : 2.2);
+  if (petRuntime.gestureUntil && performance.now() >= petRuntime.gestureUntil) {
+    petRuntime.gesture = '';
+    petRuntime.gestureUntil = 0;
+  }
+  const bob = moving ? Math.abs(Math.sin(petPresentation.phase)) * 0.025 : Math.sin(petPresentation.phase) * 0.012;
+  const bounce = petRuntime.gesture === 'bounce' ? Math.abs(Math.sin(petPresentation.phase * 1.5)) * 0.08 : 0;
+  const wave = petRuntime.gesture === 'wave' ? Math.sin(petPresentation.phase * 2.2) * 0.12 : 0;
+  pet.inner.position.y = bob + bounce;
+  pet.inner.rotation.x = petControllerState.state === 'sleepy' ? 0.28 : petControllerState.mood === 'worried' ? 0.08 : 0;
+  pet.inner.rotation.y = wave;
+  pet.inner.rotation.z = petControllerState.state === 'sleepy' ? 0.03 : petControllerState.mood === 'happy' ? Math.sin(petPresentation.phase) * 0.035 : petControllerState.mood === 'worried' ? 0.06 : 0;
 }
 
 function applyAction(action) {
@@ -3356,7 +3960,6 @@ function applyAction(action) {
     case 'picket': startStrike(); break;
     case 'throw_tomato': npcThrowTomato(); break;
     case 'invert': startInvert(); break;
-
     case 'goto': if (arg === 'car') setRoute(carSpot()); else if (arg && PLACES[arg]) setRoute(PLACES[arg]); break;
     default: break;
   }
@@ -3366,6 +3969,7 @@ function applyAction(action) {
 let bubbleUntil = 0;
 function showBubble(text, secs = 5) {
   bubbleTxt.textContent = text;
+  bubbleEl.querySelector('.who').textContent = npcDisplayName.toUpperCase();
   bubbleEl.style.display = 'block';
   bubbleUntil = performance.now() + secs * 1000;
 }
@@ -3401,9 +4005,27 @@ addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeChat();
     return;
   }
+  const modal = activeModalId();
+  if (modal) {
+    const shortcut = modalShortcut(modal, e.code, e.repeat);
+    if (shortcut === 'close-stats') { e.preventDefault(); toggleStats(); return; }
+    if (shortcut === 'close-board') { toggleBoard(); return; }
+    if (shortcut === 'close-challenges') { toggleChallenges(); return; }
+    if (shortcut === 'close-settings') { toggleSettings(); return; }
+    if (shortcut?.startsWith('challenge:')) {
+      startChallenge(['rage', 'citizen', 'marathon'][+shortcut.slice(-1) - 1]);
+      return;
+    }
+    const targetTag = e.target?.tagName;
+    if (!['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(targetTag)) e.preventDefault();
+    return;
+  }
   initAudio(); // any gesture unlocks game audio
   keys[e.code] = true;
   if (e.code === 'KeyT' && !e.repeat) startListening();
+  if (e.code === 'KeyB' && !e.repeat) {
+    applyPetCommand(petControllerState.visible ? 'dismiss' : 'summon');
+  }
   // typed chat (E) — the fallback when the mic can't work (no internet, no
   // permission, Safari) and the only way to read the conversation log
   if (e.code === 'KeyE' && !e.repeat && !car.inCar) openChat();
@@ -3501,6 +4123,7 @@ function punch(power = 0) {
   const hitNum = npcState.punchCount;
   mood.happiness = Math.max(0, mood.happiness - 2);
   stats.punches++;
+  petReact('punch');
   memAdd('punches');
   hitJuice(power);
   ach('firstblood', 'First Blood — you punched an AI');
@@ -3587,7 +4210,7 @@ function updatePlayer(dt) {
   const fwd = _v1.set(Math.sin(camYaw), 0, Math.cos(camYaw));
   const right = _v2.set(-fwd.z, 0, fwd.x);
   let mx = 0, mz = 0;
-  if (!chatOpen) {
+  if (!chatOpen && !activeModalId()) {
     if (keys.KeyW) mz += 1;
     if (keys.KeyS) mz -= 1;
     if (keys.KeyD) mx += 1;
@@ -3610,6 +4233,10 @@ function updatePlayer(dt) {
       playerState.stepAcc += dt;
       const interval = running ? 0.31 : 0.48;
       if (playerState.stepAcc >= interval) { playerState.stepAcc = 0; footstep(running); }
+    }
+    if (petControllerState.visible && performance.now() >= petRuntime.nextMoveReaction) {
+      petRuntime.nextMoveReaction = performance.now() + 2200;
+      petReact('player_move');
     }
   } else playerState.stepAcc = 0.3;
 
@@ -3718,7 +4345,9 @@ function updateNPC(dt) {
   }
 
   // happiness slowly drifts back toward neutral 6
+  const previousPetMood = mood.happiness;
   mood.happiness += (6 - mood.happiness) * dt * 0.012;
+  if (petControllerState.visible && Math.abs(previousPetMood - mood.happiness) > 1) petReact('npc_mood', mood.happiness);
 
   // P1-8: decay punch count (1 per 60s)
   npcState.punchDecayTimer += dt;
@@ -4137,7 +4766,9 @@ function updateEnvironment(now) {
 
 function updateOverlays() {
   if (performance.now() < bubbleUntil) {
-    const p = _v1.copy(npc.group.position); p.y += 2.0;
+    const petBubble = performance.now() < petBubbleUntil && pet?.group?.visible;
+    const bubbleTarget = petBubble ? pet.group : npc.group;
+    const p = _v1.copy(bubbleTarget.position); p.y += petBubble ? 1.25 : 2.0;
     p.project(camera);
     if (p.z < 1) {
       bubbleEl.style.display = 'block';
@@ -4264,11 +4895,36 @@ async function boot() {
   bootMsg.textContent = 'loading characters… (a custom FBX can take ~10s the first time)';
   const gltfLoader = new GLTFLoader();
   const fbxLoader = new FBXLoader();
-  const tryGlb = (url) => gltfLoader.loadAsync(url).catch(() => null);
+  const tryGlb = async (url) => {
+    try {
+      const head = await fetch(url, { method: 'HEAD' });
+      if (!head.ok || head.status === 204) return null;
+      return await gltfLoader.loadAsync(url);
+    } catch { return null; }
+  };
+  const tryPetGlb = async () => {
+    const url = './assets/chopper.glb';
+    let lastError = null;
+    // Load the actual binary instead of requiring a HEAD preflight. Some
+    // static hosts reject HEAD or return an unhelpful MIME type even though
+    // the GLB GET works correctly.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const gltf = await gltfLoader.loadAsync(url);
+        petAssetDiagnostics = inspectPetAsset(gltf);
+        return gltf;
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    petAssetDiagnostics = { ...petAssetFallback({ error: lastError }), available: false };
+    return null;
+  };
   const tryFbx = async (url) => {
     try {
       const head = await fetch(url, { method: 'HEAD' });
-      if (!head.ok) return null;
+      if (!head.ok || head.status === 204) return null;
       const obj = await fbxLoader.loadAsync(url);
       // Canonicalize Mixamo bone names: rigs vary ("mixamorig:Hips",
       // "mixamorig7Hips", "mixamorig1:Hips"…) — normalize all to
@@ -4287,13 +4943,14 @@ async function boot() {
   };
   // Drop a character at assets/npc.glb / assets/character.fbx / assets/player.glb
   // and it takes over automatically.
-  const [soldier, xbot, npcGlb, playerGlb, npcFbx, mocap] = await Promise.all([
+  const [soldier, xbot, npcGlb, playerGlb, npcFbx, mocap, chopperGlb] = await Promise.all([
     tryGlb('./assets/Soldier.glb'),
     tryGlb('./assets/Xbot.glb'),
     tryGlb('./assets/npc.glb'),
     tryGlb('./assets/player.glb'),
     tryFbx('./assets/character.fbx'),
     loadMocapLib(gltfLoader).catch(() => null),
+    tryPetGlb(),
   ]);
   // Custom Mixamo characters often ship without clips (yours has zero) —
   // borrow idle/walk/run/gestures from Xbot via the module-level bakeRetarget
@@ -4309,6 +4966,7 @@ async function boot() {
   // YOUR character (character.fbx) plays as the PLAYER; the Soldier is the NPC.
   const customPlayer = withDonorClips(playerGlb || npcFbx, xbot);
   const customNpc = withDonorClips(npcGlb, xbot);
+  const petGlb = withDonorClips(chopperGlb, xbot);
   [customPlayer, customNpc].forEach((model) => {
     if (!model?.scene) return;
     model.scene.traverse((o) => {
@@ -4344,6 +5002,19 @@ async function boot() {
     player = capsuleFallback('#3f6b8a', 0);
   }
 
+  if (petGlb) {
+    pet = prepModel(petGlb, PET_ASSET_CONFIG.modelYaw, mocap, true, false);
+    pet.group.scale.setScalar(PET_ASSET_CONFIG.scale);
+  } else {
+    pet = capsuleFallback('#a86f8f', 0);
+    pet.group.scale.setScalar(PET_ASSET_CONFIG.scale);
+  }
+  pet.group.visible = false;
+  petRuntime.lastPos.copy(pet.group.position);
+  petAssetLog();
+  globalThis.__petDiagnostics = { ...petAssetDiagnostics, state: serializePetState(petControllerState) };
+  updatePetBar();
+
   buildNav();
 
   player.group.position.set(0, 0, 10.5);
@@ -4367,8 +5038,8 @@ async function boot() {
   }
 
   // M5: title screen — the world is ready behind the curtain, enter on click
-  bootMsg.innerHTML = `${modelLabel}<br>session #${memory.sessions} · relationship: ${lastStage}` +
-    (memory.playerName ? `<br>welcome back, ${memory.playerName}` : '');
+  bootMsg.innerHTML = `${escapeHtml(modelLabel)}<br>session #${escapeHtml(memory.sessions)} · relationship: ${escapeHtml(lastStage)}` +
+    (memory.playerName ? `<br>welcome back, ${escapeHtml(memory.playerName)}` : '');
   const startBtn = document.createElement('button');
   startBtn.id = 'startbtn';
   startBtn.textContent = memory.sessions > 1 ? '😏 BACK FOR MORE' : '😈 LET ME AT HIM';
@@ -4420,6 +5091,8 @@ async function boot() {
     gameMinutes += dt;
     updatePlayer(dt);
     updateCar(dt);
+    updatePetCar();
+    updatePet(dt);
     updateDebris(dt);
     updateSmoke(dt);
     updateTomatoes(dt);
@@ -4432,6 +5105,7 @@ async function boot() {
     tipTick(nowT);
     player.anim.update(dt);
     npc.anim.update(dt);
+    if (pet?.anim) pet.anim.update(dt);
     if (composer && settings.fancy) composer.render();
     else renderer.render(scene, camera);
     // selfie must be captured in the same frame the buffer was drawn
